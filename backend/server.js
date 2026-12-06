@@ -29,6 +29,9 @@ CRITICAL RULES:
 6. Emphasize that your advice is emergency first-aid support, not a replacement for professional emergency medicine.
 `;
 
+// In-memory store with eventId deduplication for emergency event sync
+const emergencyEventsStore = new Map();
+
 // Health check endpoint
 app.get('/api/v1/health', (req, res) => {
   res.json({
@@ -37,7 +40,65 @@ app.get('/api/v1/health', (req, res) => {
     provider: AI_PROVIDER,
     hasApiKey: Boolean(AI_API_KEY),
     multimodalSupported: true,
+    emergencySyncSupported: true,
     timestamp: new Date().toISOString()
+  });
+});
+
+// Idempotent Emergency Event Synchronization endpoint
+app.post('/api/v1/emergency-events', (req, res) => {
+  const {
+    eventId,
+    timestampMs,
+    suspectedType,
+    severity,
+    peakAccelerationMs2,
+    peakGForce,
+    confidence,
+    durationMs,
+    confirmationStatus,
+    location
+  } = req.body || {};
+
+  if (!eventId || typeof eventId !== 'string' || !suspectedType) {
+    return res.status(400).json({
+      status: 'error',
+      message: 'eventId and suspectedType are required.'
+    });
+  }
+
+  const isDuplicate = emergencyEventsStore.has(eventId);
+  const storedRecord = {
+    eventId,
+    timestampMs: timestampMs || Date.now(),
+    suspectedType,
+    severity: severity || 'POTENTIALLY_CRITICAL',
+    peakAccelerationMs2: Number(peakAccelerationMs2) || 0,
+    peakGForce: Number(peakGForce) || 0,
+    confidence: Number(confidence) || 0,
+    durationMs: Number(durationMs) || 0,
+    confirmationStatus: confirmationStatus || 'AUTO_ESCALATED_TIMEOUT',
+    location: location || null,
+    receivedAt: isDuplicate ? emergencyEventsStore.get(eventId).receivedAt : new Date().toISOString(),
+    updatedAt: new Date().toISOString()
+  };
+
+  emergencyEventsStore.set(eventId, storedRecord);
+  console.log(`[${new Date().toISOString()}] Emergency event ${isDuplicate ? 'deduplicated' : 'received'}: ${eventId} (${suspectedType}, ${storedRecord.peakGForce}g)`);
+
+  return res.status(isDuplicate ? 200 : 201).json({
+    status: 'delivered',
+    duplicate: isDuplicate,
+    eventId,
+    receivedAt: storedRecord.receivedAt
+  });
+});
+
+app.get('/api/v1/emergency-events', (req, res) => {
+  res.json({
+    status: 'ok',
+    count: emergencyEventsStore.size,
+    events: Array.from(emergencyEventsStore.values())
   });
 });
 
