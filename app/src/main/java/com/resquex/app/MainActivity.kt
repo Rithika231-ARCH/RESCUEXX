@@ -1,12 +1,18 @@
 package com.resquex.app
 
 import com.resquex.app.ui.ChatScreen
+import com.resquex.app.ui.EmergencyConfirmationOverlay
+import com.resquex.app.ui.EscalatedSosStatusBanner
+import com.resquex.app.ui.MotionMonitorScreen
 import com.resquex.app.ui.NavigationScreen
 import com.resquex.app.ui.PulseEstimationScreen
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.resquex.app.viewmodel.EmergencyViewModel
+import com.resquex.app.viewmodel.MotionMonitorViewModel
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -66,6 +72,19 @@ fun mutableStateof(value: Boolean) {}
 
 @Composable
 fun ResqueXHomeScreen() {
+    val motionViewModel: MotionMonitorViewModel = viewModel()
+    val motionState by motionViewModel.monitoringState.collectAsState()
+    val motionSettings by motionViewModel.settings.collectAsState()
+    val activeEmergencyAlert by motionViewModel.activeAlert.collectAsState()
+    val lastEscalatedEvent by motionViewModel.lastEscalatedEvent.collectAsState()
+
+    // Resume monitoring automatically if user previously consented and enabled it
+    LaunchedEffect(motionSettings.consentAccepted, motionSettings.autoDetectionEnabled) {
+        if (motionSettings.consentAccepted && motionSettings.autoDetectionEnabled && !motionState.isRunning) {
+            motionViewModel.toggleAutoDetection(true)
+        }
+    }
+
     var showEmergencyScreen by remember {
         mutableStateOf(false)
     }
@@ -80,6 +99,17 @@ fun ResqueXHomeScreen() {
     }
     var showPulseScreen by remember {
         mutableStateOf(false)
+    }
+    var showMotionMonitorScreen by remember {
+        mutableStateOf(false)
+    }
+
+    activeEmergencyAlert?.let { alert ->
+        EmergencyConfirmationOverlay(
+            alert = alert,
+            onConfirmEmergency = { motionViewModel.confirmEmergencyNow() },
+            onCancelFalseAlarm = { motionViewModel.cancelFalseAlarm() }
+        )
     }
 
 
@@ -125,6 +155,13 @@ fun ResqueXHomeScreen() {
                 showPulseScreen = false
             }
         )
+    } else if (showMotionMonitorScreen) {
+        MotionMonitorScreen(
+            viewModel = motionViewModel,
+            onBack = {
+                showMotionMonitorScreen = false
+            }
+        )
     } else {
         Surface(
             modifier = Modifier.fillMaxSize(),
@@ -133,9 +170,17 @@ fun ResqueXHomeScreen() {
             Column(
             modifier = Modifier
                 .fillMaxSize()
+                .verticalScroll(rememberScrollState())
                 .padding(20.dp),
             horizontalAlignment = Alignment.Start
         ) {
+            lastEscalatedEvent?.let { escalated ->
+                EscalatedSosStatusBanner(
+                    event = escalated,
+                    onDismiss = { motionViewModel.dismissLastEscalatedBanner() }
+                )
+            }
+
             Text(
                 text = "RESQUE-X",
                 fontSize = 30.sp,
@@ -268,6 +313,19 @@ fun ResqueXHomeScreen() {
                 description = "Help locate nearby emergency facilities",
                 backgroundColor = Color(0xFFF0E6FA),
                 onClick = { showNavigationScreen = true }
+            )
+
+            FeatureCard(
+                title = "Auto Motion Detection",
+                description = if (motionState.isRunning) {
+                    "Active (${motionState.samplingMode.label}) • Offline-capable"
+                } else if (!motionState.availability.isMonitoringSupported) {
+                    "Accelerometer unavailable on device • Manual SOS active"
+                } else {
+                    "Fall & impact monitoring, SOS countdown & diagnostics"
+                },
+                backgroundColor = if (motionState.isRunning) Color(0xFFE4F4E8) else Color(0xFFFFE5E5),
+                onClick = { showMotionMonitorScreen = true }
             )
 
             Spacer(modifier = Modifier.height(16.dp))
