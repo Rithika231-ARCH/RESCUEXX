@@ -96,11 +96,23 @@ class EmergencyDetectionCoordinator private constructor(context: Context) {
     val lastEscalatedEvent: StateFlow<EmergencyEventEntity?> = _lastEscalatedEvent.asStateFlow()
 
     private var countdownJob: Job? = null
+    @Volatile private var isCprSessionActive: Boolean = false
 
     init {
         connectivityMonitor.start()
         val settings = preferences.settings.value
         motionSensorManager.updateConfiguration(settings.sensitivity, settings.shakeToSosEnabled)
+    }
+
+    /**
+     * Suppresses automatic motion-SOS popups while the user is actively using the CPR Assistant,
+     * preventing rhythmic compressions from triggering false emergency countdown overlays.
+     */
+    fun setCprSessionActive(active: Boolean) {
+        isCprSessionActive = active
+        if (!active) {
+            motionSensorManager.triggerCooldown(10_000L)
+        }
     }
 
     fun startMotionMonitoring(): Boolean {
@@ -160,8 +172,8 @@ class EmergencyDetectionCoordinator private constructor(context: Context) {
     }
 
     private fun onCandidateEmergencyDetected(classification: MotionClassificationResult) {
-        // Prevent duplicate concurrent confirmation overlays
-        if (_activeAlert.value != null) return
+        // Prevent duplicate concurrent confirmation overlays or false triggers during active CPR
+        if (isCprSessionActive || _activeAlert.value != null) return
 
         val settings = preferences.settings.value
         val totalSeconds = settings.countdownSeconds

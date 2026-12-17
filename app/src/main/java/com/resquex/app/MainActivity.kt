@@ -1,6 +1,7 @@
 package com.resquex.app
 
 import com.resquex.app.ui.ChatScreen
+import com.resquex.app.ui.CprAssistantScreen
 import com.resquex.app.ui.EmergencyConfirmationOverlay
 import com.resquex.app.ui.EscalatedSosStatusBanner
 import com.resquex.app.ui.MotionMonitorScreen
@@ -103,6 +104,9 @@ fun ResqueXHomeScreen() {
     var showMotionMonitorScreen by remember {
         mutableStateOf(false)
     }
+    var showCprScreen by remember {
+        mutableStateOf(false)
+    }
 
     activeEmergencyAlert?.let { alert ->
         EmergencyConfirmationOverlay(
@@ -160,6 +164,12 @@ fun ResqueXHomeScreen() {
             viewModel = motionViewModel,
             onBack = {
                 showMotionMonitorScreen = false
+            }
+        )
+    } else if (showCprScreen) {
+        CprAssistantScreen(
+            onBack = {
+                showCprScreen = false
             }
         )
     } else {
@@ -297,8 +307,9 @@ fun ResqueXHomeScreen() {
 
             FeatureCard(
                 title = "CPR Assistant",
-                description = "CPR guidance and practice support",
-                backgroundColor = Color(0xFFE4F4E8)
+                description = "Live compression rate, 100–120 BPM metronome & AED guide",
+                backgroundColor = Color(0xFFE4F4E8),
+                onClick = { showCprScreen = true }
             )
 
             FeatureCard(
