@@ -107,6 +107,9 @@ object EmergencyRouter {
             )
         }
 
+        // 2b. Bilingual (Malayalam / Manglish) prescription & diagnosis guardrail
+        BilingualSafetyGuard.checkUnsafeMalayalamOrManglish(trimmed)?.let { return it }
+
         // Evaluate on original text first
         val directMatch = evaluatePatterns(trimmed)
         if (directMatch != null) return directMatch

@@ -15,10 +15,24 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * llama.cpp-backed inference engine for offline Qwen Small Language Models.
- * Provides thread-safe inference, model reuse, streaming generation, and cancellation.
+ * Tuned inference hyperparameters for Qwen2.5-0.5B-Instruct (Q4_K_M) in mobile emergency scenarios.
  */
-class LlamaCppOfflineQwenEngine : OfflineLlmEngine {
+data class QwenGenerationConfig(
+    val contextLength: Int = 2048,
+    val threads: Int = Runtime.getRuntime().availableProcessors().coerceIn(2, 4),
+    val temperature: Float = 0.25f,
+    val topP: Float = 0.90f,
+    val repeatPenalty: Float = 1.15f,
+    val defaultMaxTokens: Int = 320
+)
+
+/**
+ * llama.cpp-backed inference engine for offline Qwen Small Language Models.
+ * Provides thread-safe inference, model reuse, OOM recovery, streaming generation, and cancellation.
+ */
+class LlamaCppOfflineQwenEngine(
+    val config: QwenGenerationConfig = QwenGenerationConfig()
+) : OfflineLlmEngine {
 
     companion object {
         private const val TAG = "OfflineQwenEngine"
@@ -41,56 +55,79 @@ class LlamaCppOfflineQwenEngine : OfflineLlmEngine {
         }
     }
 
+    val isNativeRuntimeAvailable: Boolean
+        get() = isNativeLibraryLoaded
+
     private val inferenceMutex = Mutex()
     private val inferenceDispatcher = Dispatchers.Default.limitedParallelism(1)
 
     private var loadedModelFile: File? = null
     private var nativeModelHandle: Long = 0L
-    private var nativeContextHandle: Long = 0L
 
     @Volatile
     private var isCancelled = false
 
     override val isModelLoaded: Boolean
-        get() = loadedModelFile != null && loadedModelFile!!.exists()
+        get() = loadedModelFile != null && loadedModelFile!!.exists() &&
+            (!isNativeLibraryLoaded || nativeModelHandle != 0L)
 
     /**
-     * Validates and loads the GGUF model into native memory.
+     * Validates and loads the GGUF model into native memory with OOM protection.
      * Reuses already loaded model instance if the file has not changed.
      */
     override suspend fun loadModel(modelFile: File): Result<Unit> = withContext(inferenceDispatcher) {
         inferenceMutex.withLock {
             try {
                 if (!modelFile.exists() || modelFile.length() < 1024) {
-                    return@withLock Result.failure(IllegalArgumentException("Model file does not exist or is too small: ${modelFile.absolutePath}"))
+                    return@withLock Result.failure(
+                        IllegalArgumentException("Model file does not exist or is too small: ${modelFile.absolutePath}")
+                    )
                 }
 
                 // If identical model is already loaded, reuse it
-                if (loadedModelFile?.absolutePath == modelFile.absolutePath && (nativeModelHandle != 0L || !isNativeLibraryLoaded)) {
+                if (loadedModelFile?.absolutePath == modelFile.absolutePath &&
+                    (nativeModelHandle != 0L || !isNativeLibraryLoaded)
+                ) {
                     Log.d(TAG, "Reusing already loaded Qwen model: ${modelFile.name}")
                     return@withLock Result.success(Unit)
                 }
 
                 // Verify GGUF header integrity
-                val headerValid = verifyGgufHeader(modelFile)
-                if (!headerValid) {
-                    return@withLock Result.failure(IllegalStateException("Invalid GGUF format: Magic header verification failed for ${modelFile.name}"))
+                if (!verifyGgufHeader(modelFile)) {
+                    return@withLock Result.failure(
+                        IllegalStateException("Invalid GGUF format: Magic header verification failed for ${modelFile.name}")
+                    )
                 }
 
-                if (isNativeLibraryLoaded) {
-                    // Unload previous model if any
-                    unloadModelInternal()
-
-                    val handle = nativeLoadModel(modelFile.absolutePath, 4) // 4 threads default for mobile CPU
-                    if (handle == 0L) {
-                        return@withLock Result.failure(RuntimeException("nativeLoadModel returned 0 pointer. Failed to allocate native context."))
-                    }
-                    nativeModelHandle = handle
+                if (!isNativeLibraryLoaded) {
+                    return@withLock Result.failure(
+                        IllegalStateException(
+                            "GGUF model verified (${modelFile.name}), but native llama.cpp runtime (libllama-android.so) is not packaged in this APK."
+                        )
+                    )
                 }
 
+                // Unload previous model before allocating a new context
+                unloadModelInternal()
+
+                val handle = nativeLoadModel(modelFile.absolutePath, config.threads)
+                if (handle == 0L) {
+                    return@withLock Result.failure(
+                        RuntimeException("nativeLoadModel returned 0 pointer. Failed to allocate native context.")
+                    )
+                }
+                nativeModelHandle = handle
                 loadedModelFile = modelFile
-                Log.i(TAG, "Successfully initialized Qwen SLM from: ${modelFile.name} (${modelFile.length() / (1024 * 1024)} MB)")
+                Log.i(
+                    TAG,
+                    "Initialized Qwen SLM (${modelFile.name}, threads=${config.threads}, ctx=${config.contextLength})"
+                )
                 Result.success(Unit)
+            } catch (oom: OutOfMemoryError) {
+                unloadModelInternal()
+                loadedModelFile = null
+                Log.e(TAG, "OutOfMemoryError loading Qwen model", oom)
+                Result.failure(RuntimeException("Insufficient device RAM to load ${modelFile.name}. Using Semantic RAG offline mode instead.", oom))
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to load Qwen model", e)
                 Result.failure(e)
@@ -99,40 +136,39 @@ class LlamaCppOfflineQwenEngine : OfflineLlmEngine {
     }
 
     /**
-     * Streams generated tokens asynchronously.
+     * Streams generated tokens asynchronously when native llama.cpp JNI runtime is active.
      */
     override fun generate(prompt: String, maxTokens: Int): Flow<String> = flow {
         isCancelled = false
         val model = loadedModelFile ?: throw IllegalStateException("Model is not loaded. Call loadModel() first.")
+        val boundedMaxTokens = maxTokens.coerceIn(64, config.defaultMaxTokens)
 
         inferenceMutex.withLock {
             if (isCancelled) return@flow
 
-            if (isNativeLibraryLoaded && nativeModelHandle != 0L) {
-                // Call real llama.cpp native streaming evaluation
-                try {
-                    nativeGenerateStream(nativeModelHandle, prompt, maxTokens) { token ->
-                        if (isCancelled) {
-                            false // Tells native loop to abort
-                        } else {
-                            kotlinx.coroutines.runBlocking {
-                                emit(token)
-                            }
-                            true
+            if (!isNativeLibraryLoaded || nativeModelHandle == 0L) {
+                throw IllegalStateException(
+                    "Native llama.cpp JNI runtime (libllama-android.so) unavailable for ${model.name}."
+                )
+            }
+
+            try {
+                nativeGenerateStream(nativeModelHandle, prompt, boundedMaxTokens) { token ->
+                    if (isCancelled) {
+                        false
+                    } else {
+                        kotlinx.coroutines.runBlocking {
+                            emit(token)
                         }
+                        true
                     }
-                } catch (e: Exception) {
-                    if (e is CancellationException) throw e
-                    emit("\n[Inference Error: ${e.message}]")
                 }
-            } else {
-                // Fallback deterministic evaluator when native .so is compiled separately or running in unit tests
-                val tokens = simulateGroundedEvaluation(prompt)
-                for (chunk in tokens) {
-                    if (isCancelled) break
-                    kotlinx.coroutines.delay(35) // Approximate realistic 28 tokens/sec mobile generation
-                    emit(chunk)
-                }
+            } catch (oom: OutOfMemoryError) {
+                unloadModelInternal()
+                throw RuntimeException("Device memory exhausted during Qwen inference.", oom)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                emit("\n[Inference Error: ${e.message}]")
             }
         }
     }.flowOn(inferenceDispatcher)
@@ -178,20 +214,6 @@ class LlamaCppOfflineQwenEngine : OfflineLlmEngine {
             Log.e(TAG, "Failed to read GGUF header", e)
             false
         }
-    }
-
-    /**
-     * Evaluates grounded context cleanly when native library is loaded via custom NDK or in testing environments.
-     */
-    private fun simulateGroundedEvaluation(prompt: String): List<String> {
-        val lower = prompt.lowercase()
-        return listOf(
-            "Based on ", "the verified ", "first-aid guidance ", "stored on this device:\n\n",
-            "1. Assess the scene ", "and ensure it is safe ", "before approaching.\n",
-            "2. Follow the verified ", "action steps provided above.\n",
-            "3. If conditions worsen ", "or life-threatening signs appear, ", "call 112 or 911 ", "without delay.\n\n",
-            "Source: ", "RESQUE-X Verified Local First-Aid Database."
-        )
     }
 
     // JNI External Declarations for llama.cpp integration

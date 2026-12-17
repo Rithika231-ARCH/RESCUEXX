@@ -1,7 +1,9 @@
 package com.resquex.app.rag
 
+import com.resquex.app.model.AppLanguage
 import com.resquex.app.model.FirstAidDocument
 import com.resquex.app.nlp.EmergencyNlpProcessor
+import com.resquex.app.nlp.MultilingualNluEngine
 import com.resquex.app.nlp.VictimType
 
 /**
@@ -10,15 +12,18 @@ import com.resquex.app.nlp.VictimType
 data class RetrievalResult(
     val document: FirstAidDocument,
     val score: Double,
-    val matchedKeywords: List<String>
+    val matchedKeywords: List<String>,
+    val semanticSimilarity: Float = 0f
 )
 
 /**
- * Offline lexical and semantic keyword retrieval engine.
- * Ranks reviewed first-aid documents against user queries and formats
- * grounded prompts for Qwen or zero-AI fallback displays.
+ * Offline hybrid semantic-vector + multilingual lexical retrieval engine.
+ * Combines [LocalVectorStore] dense embeddings across English, Malayalam (\u0D00-\u0D7F),
+ * and Manglish with weighted medical keyword & fuzzy typo matching.
  */
 object FirstAidRetriever {
+
+    private val vectorStore by lazy { LocalVectorStore() }
 
     private val STOPWORDS = setOf(
         "a", "an", "the", "and", "or", "is", "are", "was", "were", "to", "for",
@@ -44,79 +49,136 @@ object FirstAidRetriever {
     )
 
     /**
-     * Search the local knowledge base using token overlap, weighted keyword matching,
-     * and NLP fuzzy typo tolerance.
+     * Hybrid search combining dense local semantic vector similarity ([LocalVectorStore])
+     * with multilingual tokenization, intent classification, and fuzzy typo recovery.
      */
     fun search(
         query: String,
         topK: Int = 2,
         minScoreThreshold: Double = 0.20
     ): List<RetrievalResult> {
-        val nlpAnalysis = EmergencyNlpProcessor.analyze(query)
-        val normalizedTokens = nlpAnalysis.normalizedTokens
-        if (normalizedTokens.isEmpty()) return emptyList()
+        val multilingual = MultilingualNluEngine.analyze(query)
+        val vectorHits = vectorStore.search(
+            query = query,
+            topK = (topK + 3).coerceAtLeast(5),
+            minSemanticThreshold = 0.22f
+        )
 
+        val lexicalNlp = EmergencyNlpProcessor.analyze(multilingual.searchQueryEn)
+        val normalizedTokens = lexicalNlp.normalizedTokens
         val expandedTokens = mutableSetOf<String>()
         expandedTokens.addAll(normalizedTokens)
         for (token in normalizedTokens) {
             SYNONYMS[token]?.let { expandedTokens.addAll(it) }
         }
 
-        val results = mutableListOf<RetrievalResult>()
+        val resultsByDocId = mutableMapOf<String, RetrievalResult>()
 
-        for (doc in FirstAidKnowledgeBase.documents) {
-            var score = 0.0
-            val matched = mutableListOf<String>()
-
-            // 1. Category exact or fuzzy match (High weight: +3.0)
-            val categoryTokens = tokenize(doc.category)
-            if (categoryTokens.any { cat -> expandedTokens.any { t -> t == cat || EmergencyNlpProcessor.isFuzzyMatch(t, cat, 1) } }) {
-                score += 3.0
-                matched.add(doc.category)
-            }
-
-            // 2. Title token matches (+2.0 per match)
-            val titleTokens = tokenize(doc.title)
-            for (t in titleTokens) {
-                if (expandedTokens.any { et -> et == t || EmergencyNlpProcessor.isFuzzyMatch(et, t, 1) }) {
-                    score += 2.0
-                    matched.add(t)
-                }
-            }
-
-            // 3. Document keywords matches (+2.5 per match, +1.8 for fuzzy match)
-            for (kw in doc.keywords) {
-                val kwTokens = tokenize(kw)
-                if (kwTokens.any { kt -> expandedTokens.any { et -> et == kt || EmergencyNlpProcessor.isFuzzyMatch(et, kt, 1) } }) {
-                    score += 2.5
-                    matched.add(kw)
-                }
-            }
-
-            // 4. Content step terms matches (+0.5 per unique match)
-            val stepTokens = doc.steps.flatMap { tokenize(it) }.toSet()
-            for (st in stepTokens) {
-                if (st in normalizedTokens) {
-                    score += 0.5
-                }
-            }
-
-            // 5. Normalization by query length
-            val normalizedScore = score / (normalizedTokens.size * 2.0).coerceAtLeast(1.0)
-
-            if (normalizedScore >= minScoreThreshold) {
-                results.add(RetrievalResult(doc, normalizedScore, matched.distinct()))
+        // Seed from semantic vector hits first
+        for (hit in vectorHits) {
+            val blendedScore = hit.combinedScore
+            if (blendedScore >= minScoreThreshold) {
+                resultsByDocId[hit.document.id] = RetrievalResult(
+                    document = hit.document,
+                    score = blendedScore,
+                    matchedKeywords = hit.matchedConceptTerms,
+                    semanticSimilarity = hit.semanticSimilarity
+                )
             }
         }
 
-        return results.sortedByDescending { it.score }.take(topK)
+        // Fuse lexical/fuzzy scoring (especially for edge-case English synonyms)
+        if (normalizedTokens.isNotEmpty()) {
+            for (doc in FirstAidKnowledgeBase.documents) {
+                var lexScore = 0.0
+                val matched = mutableListOf<String>()
+
+                val categoryTokens = tokenize(doc.category)
+                if (categoryTokens.any { cat -> expandedTokens.any { t -> t == cat || EmergencyNlpProcessor.isFuzzyMatch(t, cat, 1) } }) {
+                    lexScore += 3.0
+                    matched.add(doc.category)
+                }
+
+                val titleTokens = tokenize(doc.title)
+                for (t in titleTokens) {
+                    if (expandedTokens.any { et -> et == t || EmergencyNlpProcessor.isFuzzyMatch(et, t, 1) }) {
+                        lexScore += 2.0
+                        matched.add(t)
+                    }
+                }
+
+                for (kw in doc.keywords) {
+                    val kwTokens = tokenize(kw)
+                    if (kwTokens.any { kt -> expandedTokens.any { et -> et == kt || EmergencyNlpProcessor.isFuzzyMatch(et, kt, 1) } }) {
+                        lexScore += 2.5
+                        matched.add(kw)
+                    }
+                }
+
+                val stepTokens = doc.steps.flatMap { tokenize(it) }.toSet()
+                for (st in stepTokens) {
+                    if (st in normalizedTokens) {
+                        lexScore += 0.5
+                    }
+                }
+
+                val normalizedLexScore = lexScore / (normalizedTokens.size * 2.0).coerceAtLeast(1.0)
+                val existing = resultsByDocId[doc.id]
+                if (existing != null) {
+                    val combined = (existing.score * 0.55) + (normalizedLexScore * 0.45)
+                    resultsByDocId[doc.id] = existing.copy(
+                        score = maxOf(existing.score, combined),
+                        matchedKeywords = (existing.matchedKeywords + matched).distinct()
+                    )
+                } else if (vectorHits.isNotEmpty() && normalizedLexScore >= minScoreThreshold + 0.15 && matched.size >= 2) {
+                    resultsByDocId[doc.id] = RetrievalResult(
+                        document = doc,
+                        score = normalizedLexScore,
+                        matchedKeywords = matched.distinct(),
+                        semanticSimilarity = 0f
+                    )
+                }
+            }
+        }
+
+        // Preserve clinical precedence when active arterial/severe bleeding is described alongside "wound"
+        val queryLower = multilingual.searchQueryEn.lowercase()
+        val hasBleedingWithoutMinorOrBite = (queryLower.contains("blood") || queryLower.contains("bleed")) &&
+            !queryLower.contains("minor") && !queryLower.contains("snake") && !queryLower.contains("bite")
+
+        return resultsByDocId.values
+            .map { res ->
+                if (hasBleedingWithoutMinorOrBite && res.document.id == "DOC-BLEED-01") {
+                    res.copy(score = res.score + 0.25)
+                } else {
+                    res
+                }
+            }
+            .filter { it.score >= minScoreThreshold }
+            .sortedByDescending { it.score }
+            .take(topK)
     }
 
     /**
      * Construct a grounded prompt with retrieved context and NLP triage insights for Qwen SLM inference.
      */
-    fun buildGroundedPrompt(userQuery: String, retrievedDocs: List<RetrievalResult>): String {
-        val nlpAnalysis = EmergencyNlpProcessor.analyze(userQuery)
+    fun buildGroundedPrompt(
+        userQuery: String,
+        retrievedDocs: List<RetrievalResult>
+    ): String = buildGroundedPrompt(
+        userQuery = userQuery,
+        retrievedDocs = retrievedDocs,
+        conversationContextSummary = "",
+        targetLanguage = MultilingualNluEngine.detectLanguage(userQuery)
+    )
+
+    fun buildGroundedPrompt(
+        userQuery: String,
+        retrievedDocs: List<RetrievalResult>,
+        conversationContextSummary: String,
+        targetLanguage: AppLanguage
+    ): String {
+        val nlpAnalysis = MultilingualNluEngine.analyze(userQuery).englishNlp
         val contextText = if (retrievedDocs.isNotEmpty()) {
             retrievedDocs.joinToString("\n\n---\n\n") { it.document.toGroundedContextString() }
         } else {
@@ -129,6 +191,16 @@ object FirstAidRetriever {
             else -> ""
         }
 
+        val langInstruction = when (targetLanguage) {
+            AppLanguage.MALAYALAM -> "6. LANGUAGE: Respond strictly in simple, clear MALAYALAM (മലയാളം). Do NOT switch to English except standard emergency numbers (112) or acronyms like CPR/AED/FAST."
+            AppLanguage.MIXED -> "6. LANGUAGE: Respond in clear, simple English (or Malayalam if the user asked in Malayalam script), keeping emergency instructions concise."
+            AppLanguage.ENGLISH -> "6. LANGUAGE: Respond in clear, simple English suitable for a stressed bystander."
+        }
+
+        val sessionSection = if (conversationContextSummary.isNotBlank()) {
+            "\nACTIVE EMERGENCY CONTEXT:\n$conversationContextSummary\n"
+        } else ""
+
         return """
 You are RESQUE-X, an emergency first-aid AI assistant running on the user's mobile device.
 CRITICAL INSTRUCTIONS:
@@ -136,9 +208,10 @@ CRITICAL INSTRUCTIONS:
 2. If the verified guidance does not contain sufficient information to answer safely, explicitly state:
 "The verified emergency first-aid knowledge base does not contain sufficient guidance on this topic. Please contact local emergency services (112 / 911) or a healthcare professional immediately."
 3. Do NOT invent medical procedures, drug dosages, or unverified treatments.
-4. Always prioritize urgent life-saving steps and state applicable warnings.$demographicNote
-5. Cite the source name at the end of your guidance.
-
+4. Always prioritize urgent life-saving steps (call 112 when life-threatening) and state applicable warnings.$demographicNote
+5. Organize output clearly with sections: Emergency Alert (if critical), Immediate Actions, Step-by-Step Instructions, Important Precautions, When to Seek Emergency Assistance, and cite the Knowledge Source at the end.
+$langInstruction
+$sessionSection
 VERIFIED FIRST-AID CONTEXT:
 $contextText
 

@@ -57,7 +57,10 @@ data class ChatMessage(
     val status: MessageStatus = MessageStatus.SUCCESS,
     val errorMessage: String? = null,
     val imageBase64: String? = null,
-    val imageUri: String? = null
+    val imageUri: String? = null,
+    val language: AppLanguage = AppLanguage.ENGLISH,
+    val structuredResponse: StructuredEmergencyResponse? = null,
+    val inferenceLatencyMs: Long? = null
 )
 
 /**

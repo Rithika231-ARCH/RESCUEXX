@@ -66,6 +66,8 @@ fun ChatScreen(
     val chatMode by chatViewModel.chatMode.collectAsState()
     val modelStatus by chatViewModel.modelStatus.collectAsState()
     val isSpeaking by chatViewModel.isSpeaking.collectAsState()
+    val isOnline by chatViewModel.isOnline.collectAsState()
+    val isNativeQwenAvailable = chatViewModel.isNativeQwenRuntimeAvailable
 
     var inputText by remember { mutableStateOf("") }
     var showModelSettingsDialog by remember { mutableStateOf(false) }
@@ -232,6 +234,13 @@ fun ChatScreen(
                 .fillMaxSize()
                 .padding(paddingValues)
         ) {
+            ConnectivityAndAiStatusBanner(
+                isOnline = isOnline,
+                chatMode = chatMode,
+                modelStatus = modelStatus,
+                isNativeQwenAvailable = isNativeQwenAvailable,
+                onResetCase = { chatViewModel.resetEmergencyContext() }
+            )
             // Message List
             LazyColumn(
                 state = listState,
@@ -272,8 +281,8 @@ fun ChatScreen(
                 }
             }
 
-            // Quick Prompt Suggestions
-            QuickPromptChips(
+            // Bilingual (English / Malayalam) Quick Prompt Suggestions
+            BilingualQuickPromptBar(
                 onSelectPrompt = { prompt ->
                     chatViewModel.sendMessage(prompt)
                 }
@@ -519,7 +528,7 @@ fun ChatMessageItem(
             val (badgeText, badgeBg, badgeTextColor) = when (message.source) {
                 MessageSource.VERIFIED_EMERGENCY -> Triple("CRITICAL EMERGENCY ACTION", EmergencyRed, Color.White)
                 MessageSource.OFFLINE_QWEN -> Triple("OFFLINE QWEN SLM", ForestGreen, Color.White)
-                MessageSource.LOCAL_KNOWLEDGE_BASE -> Triple("VERIFIED FIRST-AID KB", Color(0xFF0C8599), Color.White)
+                MessageSource.LOCAL_KNOWLEDGE_BASE -> Triple("SEMANTIC RAG • VERIFIED KB", Color(0xFF0C8599), Color.White)
                 MessageSource.CLOUD_AI -> Triple("CLOUD AI GATEWAY", DarkBlue, Color.White)
                 MessageSource.SYSTEM_NOTICE -> Triple("SYSTEM", Color.DarkGray, Color.White)
             }
@@ -579,6 +588,8 @@ fun ChatMessageItem(
                         card = message.emergencyCard,
                         onCallEmergency = onCallEmergency
                     )
+                } else if (!isUser && message.structuredResponse != null) {
+                    StructuredEmergencyResponseView(response = message.structuredResponse)
                 } else {
                     Text(
                         text = message.text,
@@ -588,13 +599,19 @@ fun ChatMessageItem(
                     )
                 }
 
-                // Citations row
-                if (message.citations.isNotEmpty() && message.emergencyCard == null) {
+                // Citations & latency row
+                if (!isUser && (message.citations.isNotEmpty() || message.inferenceLatencyMs != null) && message.emergencyCard == null) {
                     Spacer(modifier = Modifier.height(8.dp))
                     HorizontalDivider(color = Color(0xFFEDF2F7))
                     Spacer(modifier = Modifier.height(6.dp))
+                    val latencyLabel = message.inferenceLatencyMs?.let { " • ${it}ms offline" }.orEmpty()
+                    val citeText = if (message.citations.isNotEmpty()) {
+                        "Source: ${message.citations.joinToString("; ")}$latencyLabel"
+                    } else {
+                        "Processed locally$latencyLabel"
+                    }
                     Text(
-                        text = "Source: ${message.citations.joinToString("; ")}",
+                        text = citeText,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium,
                         color = Color.Gray

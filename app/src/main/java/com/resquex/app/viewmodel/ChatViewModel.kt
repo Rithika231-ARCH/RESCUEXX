@@ -25,6 +25,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     val chatMode: StateFlow<ChatMode> = repository.chatMode
     val isGenerating: StateFlow<Boolean> = repository.isGenerating
     val modelStatus: StateFlow<ModelStatus> = repository.modelManager.modelStatus
+    val isOnline: StateFlow<Boolean> = repository.isOnline
+    val isNativeQwenRuntimeAvailable: Boolean = repository.isNativeQwenRuntimeAvailable
     val isSpeaking: StateFlow<Boolean> = ttsEngine.isSpeaking
 
     fun sendMessage(
@@ -63,8 +65,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun resetEmergencyContext() {
+        repository.resetEmergencyContext()
+    }
+
     override fun onCleared() {
         super.onCleared()
+        repository.connectivityMonitor.stop()
         ttsEngine.shutdown()
     }
 

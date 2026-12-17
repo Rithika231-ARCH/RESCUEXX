@@ -282,5 +282,5 @@ object FirstAidKnowledgeBase {
             reviewDate = LAST_REVIEW_DATE,
             version = KNOWLEDGE_BASE_VERSION
         )
-    )
+    ) + AdditionalFirstAidDocuments.documents
 }
