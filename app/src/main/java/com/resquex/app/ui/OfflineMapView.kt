@@ -33,16 +33,14 @@ fun OfflineMapView(
 ) {
     val context = LocalContext.current
 
-    // Initialize osmdroid configuration for caching
-    remember {
+    val mapView = remember {
+        // Initialize osmdroid configuration for caching before MapView creation
         val basePath = File(context.cacheDir, "osmdroid")
         val tileCache = File(basePath, "tiles")
         Configuration.getInstance().userAgentValue = context.packageName
         Configuration.getInstance().osmdroidBasePath = basePath
         Configuration.getInstance().osmdroidTileCache = tileCache
-    }
 
-    val mapView = remember {
         MapView(context).apply {
             setTileSource(TileSourceFactory.MAPNIK)
             setMultiTouchControls(true)
